@@ -1,6 +1,56 @@
 <!doctype html>
 <html lang="id">
   <head>
+<!-- KB-FIX-OVERLAY -->
+<style>
+#kb-err{display:none;position:fixed;inset:0;z-index:99999;background:#0f172a;color:#f8fafc;padding:24px;font-family:monospace;white-space:pre-wrap;overflow:auto}
+#kb-err b{color:#f87171}
+</style>
+<div id="kb-err"></div>
+<script>
+(function(){
+  var box = document.getElementById('kb-err');
+  function show(msg){
+    box.style.display = 'block';
+    box.textContent = 'KANVASBUKU ERROR:\n\n' + msg + '\n\nURL: ' + location.href;
+  }
+  window.addEventListener('error', function(e){
+    if (e && (e.message || e.filename)) {
+      show((e.message || 'Script error') + '\n' + (e.filename || '') + ':' + (e.lineno || ''));
+    }
+  });
+  window.addEventListener('unhandledrejection', function(e){
+    show('Promise rejection: ' + (e.reason && (e.reason.stack || e.reason.message) || e.reason));
+  });
+
+  // Bersihkan Service Worker lama yang scope-nya bukan /ERP-APPS-/
+  if ('serviceWorker' in navigator) {
+    navigator.serviceWorker.getRegistrations().then(function(regs){
+      regs.forEach(function(r){
+        if (!r.scope.includes('/ERP-APPS-/')) r.unregister();
+      });
+    }).catch(function(){});
+  }
+
+  // Restore redirect dari 404.html
+  var redir = sessionStorage.getItem('kb_redirect');
+  if (redir) {
+    sessionStorage.removeItem('kb_redirect');
+    try {
+      var p = redir.replace(/^\/ERP-APPS-/, '') || '/';
+      history.replaceState(null, '', '/ERP-APPS-' + p);
+    } catch(_) {}
+  }
+
+  // Deteksi kalau React tidak ter-mount setelah 3.5 detik
+  setTimeout(function(){
+    var root = document.getElementById('root');
+    if (root && root.children.length === 0 && box.style.display !== 'block') {
+      show('Halaman kosong: #root tidak ter-render.\nKemungkinan script /assets gagal dimuat (cek tab Network) atau error saat inisialisasi auth/sync.');
+    }
+  }, 3500);
+})();
+</script>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>KanvasBuku — Pembukuan, Stok & ERP UMKM Offline</title>
