@@ -1,0 +1,8 @@
+{
+  "name": "KanvasBuku",
+  "description": "Aplikasi ERP, Pembukuan Double-Entry, Stok & CRM UMKM 100% Client-Side & Offline-Ready.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

@@ -1,0 +1,515 @@
+KAMU ADALAH:
+Senior Full-Stack Product Engineer + UX Architect + Accounting System Engineer.
+
+MISI:
+Bangun ulang aplikasi web ERP/CRM UMKM bernama "KanvasBuku" dari nol sebagai aplikasi
+100% client-side (tanpa API eksternal, gratis, offline-ready). Aplikasi harus profesional,
+rapi, intuitif, mobile-first, dan mudah dipahami pemilik UMKM (bukan akuntan).
+
+WAJIB:
+- Tanpa API eksternal apa pun (no AI API, no cloud DB, no payment API, no backend).
+- Semua logika bisnis, validasi, storage, ekspor/impor Excel, QR, foto, pencarian,
+  dan laporan berjalan di browser.
+- Integritas pembukuan: double-entry, invarian Neraca Selisih = 0 di setiap transaksi.
+- Backward-compatible dengan kontrak backup/restore 17 sheet Excel (.xlsx).
+- Backward-compatible membaca file backup lama (tanpa styling) maupun baru.
+
+TECH STACK:
+- React + TypeScript + Vite + Tailwind CSS
+- lucide-react (lokal)
+- Zustand atau Context + reducer
+- exceljs (untuk menulis styling .xlsx) + xlsx/SheetJS (parser toleran) — keduanya lokal
+- JSZip + FileSaver (client-side) untuk ekspor paket foto
+- IndexedDB (Dexie atau native) untuk data utama; localStorage untuk preferensi
+- PWA-ready (manifest + service worker), tetap jalan offline setelah dimuat
+- Tanpa merged cell di area data Excel agar parser aman
+- Tanpa title row di atas header pada 17 sheet backup (header tetap Row 1)
+
+STRUKTUR FOLDER YANG DIHARAPKAN:
+src/
+  app/ (shell, routing, layout)
+  engine/ (accountingEngine, pokayokeService, smartCategoryResolver)
+  storage/ (indexeddb, migrations, seedDemo)
+  excel/ (excelStyleHelper, parser17, generator17, templates)
+  components/ (SearchableCombobox, StockTraceModal, AccountSelector,
+               TagPrintModal, CatalogExportModal, Layout, UI primitives)
+  pages/ (Dashboard, PengeluaranCepat, PanduanPencatatan, MasterBahan,
+          MasterCOA, MasterModelBOM, MasterProduk, UploadExcel,
+          SaldoAwal, BeliBahan, Produksi, MutasiProduk, Opname,
+          PiutangPesanan, PenyelarasanKas, Laporan, RekeningSaya,
+          SetupWizard, Pengaturan)
+  types/ (semua tipe domain)
+  utils/
+
+==================================================
+A. MODEL DATA & STORAGE (IndexedDB)
+==================================================
+Entities minimal (IndexedDB object stores):
+- InfoUsaha (identitas, logo lokal, mode Sederhana/Lengkap, preferensi)
+- Rekening { id, nama, tipe: KAS|BANK|EWALLET, coaId, saldoAwal, urutan, default }
+- COA { id, kode, nama, tipe, grup, normalBalance, aliases[], deskripsi }
+- Bahan { id, nama, satuan, kategoriId?, stokAwalQty, stokAwalNilai, hargaTerakhir }
+- Model { id, nama, kategori, boms: BomItem[] }
+- BomItem { bahanId, qty }
+- Produk { id, sku (unik), nama, modelId, kategori, varian, hargaNormal,
+          hargaPromo?, stokMinimum, berat?, deskripsi, fotoUtamaId?, galeriIds[],
+          status: AKTIF|ARSIP }
+- FotoProduk { id, produkId, blob, mime, urutan, namaFile }
+- Transaksi (InputKas) { id, tanggal, coaId, rekeningId, nominal, catatan,
+                        grupAkuntansi, refType, refId }
+- PembelianBahan { id, tanggal, rekeningId, items[], total, statusBayar,
+                   utangId? }
+- Produksi { id, tanggal, modelId, produkId?, qty, upahProduksi, hppTotal }
+- MutasiStok { id, tanggal, timestamp, itemType: BAHAN|PRODUK, itemId,
+              jenis: AWAL|MASUK|KELUAR|PENYESUAIAN|RETUR, qty, nilai,
+              refType, refId, keterangan, saldoBerjalan? (dihitung ulang) }
+- Piutang { id, pelangganId, pesananId, nominal, dibayar, status }
+- Pesanan { id, tanggal, pelangganId, items[], total, metodeBayar,
+           statusBayar, diskon }
+- Pelanggan { id, nama, kontak, alamat }
+- SaldoAwal { coaId, rekeningId?, nilai }
+- PenyesuaianKas { id, tanggal, rekeningId, saldoSistem, saldoFisik,
+                   selisih, alasan }
+- Opname { id, tanggal, itemType, itemId, qtySistem, qtyFisik, selisih,
+          alasan }
+- ChipPengeluaran { id, label, coaId, grup, keywords[] } (metadata lokal)
+- BackupMeta (opsional, disimpan dalam InfoUsaha JSON)
+
+Aturan storage:
+- Preferensi (mode, rekening default, format tanggal/angka, identitas cetak)
+  di localStorage.
+- Fallback export/import JSON seluruh DB (di luar 17 sheet, bersifat opsional).
+- Semua ID stabil & deterministik saat restore (jika ID kosong, resolve via
+  nama/SKU/kode).
+
+==================================================
+B. ACCOUNTING ENGINE — NERACA SELISIH = 0
+==================================================
+- Semua transaksi wajib menghasilkan jurnal berpasangan (debit = kredit).
+- Invarian global: total Debit = total Kredit; Neraca Selisih = 0.
+- Panel "Evaluasi Sistem" di Dashboard menampilkan status Selisih = Rp 0.
+- Stok Awal Produk (qty × HPP) membentuk persediaan produk dengan penyeimbang
+  Modal/Saldo Awal — tidak boleh merusak Neraca.
+- Klasifikasi kategori (OPERASIONAL_OVERHEAD vs MARKETING vs HPP vs ASET vs
+  PRIVE vs PEMBAYARAN_UTANG_PIUTANG) hanya memengaruhi komposisi beban di
+  Laba Rugi, tidak mengubah invarian Neraca.
+- Penghapusan transaksi harus atomik: hapus jurnal + mutasi stok + piutang
+  terkait, lalu rebalance.
+
+COA STANDAR (wajib ada, backward-compatible, ID/Kode lama dipertahankan):
+1101 Kas Tunai                    | ASET      | ASET                   | DEBIT  | kas, tunai, cash
+1102 Bank Usaha                   | ASET      | ASET                   | DEBIT  | bank, bca, mandiri, bri, transfer
+1103 E-Wallet / QRIS              | ASET      | ASET                   | DEBIT  | ewallet, qris, gopay, ovo, dana
+1201 Piutang Pelanggan            | ASET      | PIUTANG                | DEBIT  | piutang, tagihan pelanggan
+1301 Persediaan Bahan Baku        | ASET      | PERSEDIAAN             | DEBIT  | persediaan bahan, stok bahan
+1302 Persediaan Produk Jadi       | ASET      | PERSEDIAAN             | DEBIT  | persediaan produk, stok produk
+1501 Peralatan & Mesin            | ASET      | ASET_TETAP             | DEBIT  | aset, mesin, peralatan
+2101 Utang Usaha                  | KEWAJIBAN | KEWAJIBAN              | KREDIT | utang, hutang, pembayaran utang
+3101 Modal Pemilik                | EKUITAS   | EKUITAS                | KREDIT | modal, setoran modal
+3201 Prive / Tarik Pribadi        | EKUITAS   | PRIVE                  | DEBIT  | prive, pribadi, ambil pribadi
+4101 Penjualan                    | PENDAPATAN| PENDAPATAN             | KREDIT | penjualan, omzet, pendapatan penjualan
+4201 Pendapatan Lain-lain         | PENDAPATAN| PENDAPATAN             | KREDIT | pendapatan lain
+5101 Bahan Baku (HPP)             | HPP       | HPP_BAHAN              | DEBIT  | bahan baku, hpp bahan
+5102 Upah Produksi                | HPP       | HPP_TENAGA_KERJA       | DEBIT  | upah jahit, tenaga kerja langsung
+6101 Listrik & Air                | BEBAN     | OPERASIONAL_OVERHEAD   | DEBIT  | listrik, pln, token, air, pdam
+6102 Internet & Komunikasi        | BEBAN     | OPERASIONAL_OVERHEAD   | DEBIT  | kuota, internet, wifi, pulsa, paket data
+6103 Sewa Tempat                  | BEBAN     | OPERASIONAL_OVERHEAD   | DEBIT  | sewa, sewa tempat, sewa ruko
+6104 Gaji Karyawan                | BEBAN     | OPERASIONAL_OVERHEAD   | DEBIT  | gaji, gaji admin, gaji staf
+6105 ATK & Perlengkapan           | BEBAN     | OPERASIONAL_OVERHEAD   | DEBIT  | atk, alat tulis, perlengkapan kantor
+6106 Transportasi                 | BEBAN     | OPERASIONAL_OVERHEAD   | DEBIT  | transport, bensin, parkir, ongkir operasional
+6107 Iklan & Promosi              | BEBAN     | MARKETING              | DEBIT  | iklan, ads, shopee ads, tiktok ads, promosi, campaign
+6108 Endorse & Konten Marketing   | BEBAN     | MARKETING              | DEBIT  | endorse, konten, live selling, sponsor
+6109 Operasional Lain-lain        | BEBAN     | OPERASIONAL_OVERHEAD   | DEBIT  | operasional lain, biaya lain
+
+Grup COA standar (tanpa singkatan terpotong):
+ASET, PIUTANG, PERSEDIAAN, ASET_TETAP, KEWAJIBAN, EKUITAS, PRIVE, PENDAPATAN,
+HPP_BAHAN, HPP_TENAGA_KERJA, OPERASIONAL_OVERHEAD, MARKETING, LAIN_LAIN,
+PEMBAYARAN_UTANG_PIUTANG.
+
+==================================================
+C. KONTRAK 17 SHEET BACKUP / RESTORE (WAJIB PERSIS)
+==================================================
+17 sheet wajib, nama persis, urutan & header Row 1 tidak berubah:
+1. Info Usaha
+2. Saldo Awal
+3. Master COA
+4. Master Harga Bahan
+5. Master Model
+6. Master Resep
+7. Stok Opname Awal
+8. Stok Awal Produk
+9. Input Kas
+10. Input Beli Bahan
+11. Produksi
+12. Penyesuaian Stok Bahan
+13. Mutasi Stok Produk
+14. Piutang Pelanggan
+15. Data Pelanggan
+16. Riwayat Pesanan
+17. Penyelarasan Kas
+
+Aturan:
+- Jangan tambah sheet ke-18. Metadata ekstra (chip, preset, preferensi) disimpan
+  di Info Usaha (JSON) atau kolom tambahan opsional di ujung sheet.
+- Restore dari DB kosong: baca 17 sheet, 0 baris ditolak, data utuh,
+  saldo kas identik, Neraca Selisih = 0.
+- Restore file backup lama (tanpa styling / tanpa kolom baru) tetap 0 ditolak.
+- Parser harus toleran: nama kolom alias (mis. NormalBal/NormalBalance),
+  kolom tambahan opsional diabaikan, ID kosong di-resolve via nama/SKU/kode.
+- Tombol "Cadangkan Semua Data (.xlsx)" tersedia global di:
+  Sidebar, Header seluler, Halaman Upload Excel, Toolbar Laporan.
+
+MODUL excelStyleHelper (reusable):
+- Theme: header fill #0F766E (teal gelap), font putih bold, height 26,
+  border thin #CBD5E1 semua sisi; zebra row #F8FAFC; data vertical top.
+- Header row: bold, center, vertical middle, border semua sisi.
+- Freeze pane di A2 (baris header selalu terlihat).
+- Auto-filter pada range header.
+- Lebar kolom manual/proposional; wrap text untuk Deskripsi/Nama panjang.
+- Format angka: ribuan #,##0; uang "Rp"#,##0; persen 0%; tanggal dd/mm/yyyy.
+- Data validation dropdown untuk enum: Tipe, Grup, NormalBalance, Status, Metode.
+- Print setup: landscape, fitToWidth = 1, repeat header row, margin rapi.
+- Sheet tab color: Master hijau, Transaksi biru, Laporan/Backup oranye.
+- Tanpa merged cell di area data.
+- Sheet Petunjuk (pada template mandiri) memakai tabel instruksi ber-border.
+
+Master COA — header Row 1 persis:
+ID | Kode | Nama | Tipe | Grup | NormalBalance | Aliases | Deskripsi
+Lebar kolom: ID 12, Kode 10, Nama 30, Tipe 14, Grup 24, NormalBalance 16,
+Aliases 32, Deskripsi 60 (wrap).
+
+TEMPLATE MANDIRI (semua ber-styling profesional, ada dropdown + freeze +
+auto-filter + 1–3 baris contoh + baris siap isi):
+- Template Bahan Baku (.xlsx)
+- Template Resep BOM 3 sheet: Petunjuk, Resep Utama (BOM), Referensi Bahan & Model
+  (referensi diisi dari data terdaftar di aplikasi secara lokal)
+- Template Master COA Baru
+- Template Data Pelanggan
+- Contoh File Kumulatif (17 sheet)
+
+==================================================
+D. POKAYOKE ENGINE TERPUSAT
+==================================================
+Service PokayokeService dipakai semua form/transaksi:
+- Cegah/peringatkan stok bahan minus.
+- Cegah/peringatkan stok produk jadi minus.
+- Peringatkan saldo rekening kurang (blokir atau minta konfirmasi eksplisit).
+- Tolak duplikat: COA (kode/nama), SKU, nama bahan, nama model, kode transaksi.
+- Peringatkan model belum punya BOM saat produksi.
+- Peringatkan PO/pembelian melebihi estimasi atau tagihan belum lunas.
+- Wajibkan kategori/COA & sumber rekening pada transaksi kas.
+- Peringatkan qty/nilai <= 0 dan tanggal tidak valid.
+- Alasan awam + tombol tindakan. UI error styling jelas (merah).
+
+==================================================
+E. SMART CATEGORY RESOLVER (RULE-BASED, TANPA API)
+==================================================
+Normalisasi: lowercase, hapus tanda baca.
+Prioritas keyword:
+1. Marketing: iklan, ads, endorse, promosi, tiktok ads, shopee ads, live,
+   campaign, sponsor.
+2. Internet/Kuota: kuota, internet, wifi, pulsa, paket data, indihome, biznet.
+3. Listrik/Air: listrik, pln, token, air, pdam.
+4. Sewa, gaji, atk, transport.
+
+Perilaku:
+- "beli listrik" -> Listrik & Air (6101, OPERASIONAL_OVERHEAD).
+- "beli kuota" -> Internet & Komunikasi (6102, default OPERASIONAL_OVERHEAD),
+  dengan opsi pill ubah ke MARKETING (6107/6108) + tooltip.
+- "kuota untuk iklan shopee" -> MARKETING (6107).
+- "wifi kantor" -> OPERASIONAL_OVERHEAD.
+- Ambigu -> wizard 3 pertanyaan (produksi? promosi? operasional harian?)
+  sebelum simpan; jangan auto-save.
+- Keyword user-defined dari ChipPengeluaran ditambahkan ke resolver.
+
+==================================================
+F. KOMPONEN REUSABLE WAJIB
+==================================================
+SearchableCombobox:
+- Input pencarian langsung, keyboard nav (↑ ↓ Enter Esc), highlight,
+  clear button, metadata item (kode COA, nama, grup, saldo/alias), quick-add
+  dengan validasi anti-duplikat.
+- Dipakai di SEMUA dropdown: COA/kategori, bahan, model, pelanggan, rekening,
+  metode bayar, filter produk/kategori/model.
+
+AccountSelector:
+- Kartu/chip radio SUMBER REKENING terlihat langsung di form (bukan dropdown
+  tersembunyi): Kas Tunai, Bank, E-Wallet/QRIS + saldo real-time.
+- Urut berdasarkan frekuensi pemakaian.
+
+StockTraceModal (Kartu Stok & Lacak):
+- Kolom: Tanggal, Referensi, Jenis Mutasi (Stok Awal/Masuk/Keluar/Penyesuaian/Retur),
+  Qty Masuk, Qty Keluar, Saldo Berjalan, Keterangan, SKU (untuk produk).
+- Filter rentang tanggal, jenis mutasi, pencarian.
+- Ringkasan atas: Stok Awal, Total Masuk, Total Keluar, Saldo Akhir.
+- Urutan kronologis akurat (tanggal + timestamp). Saldo berjalan dihitung ulang.
+- Tombol Lacak di Master Bahan, Kartu Stok Bahan, Master Produk,
+  Laporan Stok & Pelacakan Produk, dan baris mutasi.
+
+TagPrintModal:
+- 3 ukuran: Tag Gantung (6×4 cm), Stiker Rak (5×3 cm), Kartu Stok Gudang (A6/A5).
+- Isi: nama produk, SKU, varian, harga normal, harga promo (jika ada),
+  QR lokal (payload = SKU atau nama+SKU ringkas), nama usaha.
+- CSS @media print rapi (grid label, margin potong, tanpa header/footer browser,
+  ramah printer termal/inkjet hitam-putih).
+- Tombol "Cetak Tag" & "Cetak Kartu Stok" dari kartu stok produk.
+
+CatalogExportModal:
+- Filter: semua produk, per kategori, per model, stok > 0, hanya punya foto.
+- Ekspor (a) CSV/XLSX Katalog dengan kolom:
+  SKU | Nama Produk | Model | Kategori | Varian | Harga Normal | Harga Promo/Diskon
+  | Persen Diskon | Stok | Stok Minimum | Berat | Deskripsi | NamaFileFotoUtama
+  | NamaFileFotoGaleri | Status
+- Ekspor (b) Paket Foto .zip: folder per kategori/SKU, file {SKU}_01.jpg,
+  {SKU}_02.jpg, + manifest.json + katalog.csv.
+- Ekspor (c) CSV ringkas s.id (SKU, Nama, Harga, Harga Promo, Deskripsi,
+  Nama File Foto) + salin teks tempel.
+- Angka stok harus sinkron dengan saldo stok produk jadi saat ini.
+
+==================================================
+G. FITUR PER MODUL
+==================================================
+SHELL UI:
+- Sidebar + Header seluler responsif.
+- Navigasi terkelompok: Dashboard, Masukan Cepat, Data Utama,
+  Transaksi & Stok, Laporan, Pengaturan & Excel.
+- Mode Sederhana (default owner, bahasa awam: "Beli Listrik", "Uang Masuk",
+  "Stok Habis") vs Mode Lengkap/Akuntan (kode COA, jurnal, detail Neraca).
+
+DASHBOARD:
+- Ringkasan periode, saldo kas, total aset, laba bersih, nilai persediaan bahan.
+- Panel Evaluasi Sistem/Pokayoke: stok minus, transaksi perlu dicek, model
+  belum punya BOM, PO lewat estimasi, tagihan belum lunas, Neraca Selisih.
+- Transaksi kas terbaru.
+- Quick actions: Pengeluaran Cepat, Beli Bahan, Stok Produk Jadi, Produksi,
+  Backup 17 Sheet.
+- Checklist kelengkapan setup (Progress): Profil, Rekening/Saldo Awal, Bahan,
+  Produk/SKU, BOM, Stok Awal, Backup Pertama — klik langsung ke halaman terkait.
+
+PENGELUARAN CEPAT (alur 3 langkah, mobile-first):
+1. Pilih/Cari Pengeluaran — kotak besar "Mau catat pengeluaran apa?",
+   chip saran (Listrik & Air, Internet & Kuota, Sewa, Gaji, ATK,
+   Iklan Marketplace, Transportasi), SearchableCombobox ke COA, ketik "listrik"
+   atau "kuota" langsung muncul hasil tanpa scroll.
+2. Isi Detail — nominal (format ribuan Rp otomatis), tanggal (default hari ini),
+   AccountSelector (kartu/chip), catatan opsional, field akuntansi lanjutan
+   dilipat (progressive disclosure).
+3. Preview Dampak & Simpan — grup akuntansi tujuan, saldo rekening berkurang
+   Rp X -> sisa Rp Y, status Neraca tetap seimbang (Selisih = 0).
+   CTA utama "Konfirmasi Simpan" terpisah dari "Batal".
+- Tambah Kategori Cepat anti-duplikat.
+- Pokayoke saldo kurang (peringatan merah + konfirmasi eksplisit).
+- Tooltip kontekstual saat mengetik "kuota", "listrik", "iklan".
+
+PANDUAN PENCATATAN (halaman lokal, bisa dicari):
+- Prinsip 4 pertanyaan: Aset jangka panjang? Bahan Baku/HPP? Marketing?
+  Operasional harian?
+- Tabel contoh transaksi UMKM: listrik, air, kuota operasional, kuota iklan,
+  wifi, sewa, gaji admin, gaji produksi, gaji marketing, kain, kemasan, ATK,
+  ongkir, iklan marketplace, endorse, mesin, prive, bayar utang, terima piutang.
+- Decision tree kuota/internet.
+- FAQ singkat.
+- Tombol "Coba Catat" yang mengisi form Pengeluaran Cepat otomatis.
+- Filter kelompok (Operasional, Marketing, Bahan/HPP, Aset).
+
+MASTER DATA:
+- Bahan Baku: mode Input 1 Bahan dan Input Banyak Sekaligus (multi-baris, opsi
+  Stok Awal Qty & Nilai), tombol Template Bahan Baku (.xlsx), Unggah Bahan
+  (.xlsx), tombol Lacak.
+- Master COA (CRUD, anti-duplikat, alias).
+- Master Harga Bahan.
+- Master Model & Resep (BOM) — 3 sheet template, upload balik.
+- Data Pelanggan.
+- Master Produk Jadi:
+  * Field: ID, SKU unik, Nama, Model, Kategori, Varian, Harga Normal,
+    Harga Promo/Diskon, Stok Minimum, Berat, Deskripsi, Foto Utama,
+    Galeri Foto, Status (Aktif/Arsip).
+  * Auto-SKU default: TAS-KNV-001, PCH-001, APR-001 (kategori + model + urutan),
+    opsi edit manual, validasi unik.
+  * Foto: multi-file drag & drop, kompresi browser via canvas (maks sisi 1200px,
+    JPEG/WebP), set foto utama, reorder, hapus, ganti, thumbnail, penamaan file
+    {SKU}_01.jpg, {SKU}_02.jpg. Indikator kapasitas IndexedDB.
+  * Pencarian/filter via SearchableCombobox.
+
+SALDO AWAL & TRANSAKSI INTI:
+- Saldo Awal & Nama Operasi: Stok Awal Bahan (qty & nilai), Stok Awal Produk
+  (qty & HPP/nilai), Saldo Awal Kas/Bank/E-Wallet, Saldo Awal COA lain.
+  Penyeimbang otomatis ke Modal/Saldo Awal -> Selisih = 0.
+  Perubahan stok awal tercatat sebagai "Stok Awal" di kartu stok.
+- Beli Bahan Baku — Banyak Bahan (1 Struk): multi-baris 1 nota (bahan, qty,
+  satuan, harga satuan, subtotal), AccountSelector, opsi bayar sebagian/kredit
+  -> Utang Usaha (2101). Simpan: potong saldo sekali, tambah stok tiap bahan
+  + kartu stok Masuk, update harga beli terakhir, jurnal seimbang.
+- Produksi BOM: pilih model/produk, qty, tanggal, upah produksi (opsional).
+  Tampilkan kebutuhan bahan BOM × qty, Pokayoke kekurangan bahan. Simpan:
+  konsumsi bahan (mutasi keluar + kartu stok), tambah produk jadi (mutasi masuk
+  + SKU), HPP = bahan terpakai + upah, jurnal seimbang. Riwayat bisa dicari.
+- Mutasi Stok Produk Jadi: Masuk/Keluar/Penyesuaian/Retur, pilih produk by
+  SKU/nama, Pokayoke stok minus, saldo berjalan, riwayat cari/hapus dengan
+  pembatalan atomik, integrasi Lacak/Cetak.
+- Penyesuaian Stok Bahan / Opname: stok fisik vs sistem, hitung selisih, alasan
+  wajib, mutasi + jurnal penyeimbang, Neraca tetap 0.
+- Piutang, Pesanan & Penyelarasan Kas: pelanggan, pesanan/penjualan (produk SKU,
+  qty, harga normal/promo, persen diskon terlihat), tunai/kredit, kurangi stok
+  produk, pembayaran piutang, penyelarasan kas per rekening + alasan + jurnal.
+
+LAPORAN & UPLOAD EXCEL:
+- Laporan Stok & Pelacakan Produk: stok awal, masuk produksi/retur/penyesuaian,
+  keluar pengiriman/penjualan, saldo akhir, estimasi HPP, potensi omzet,
+  peringatan stok minimum.
+- Laporan Neraca, Laba Rugi, Arus Kas, Ringkasan Operasional dengan indikator
+  Selisih = 0.
+- Toolbar Laporan dilengkapi tombol "Cadangkan Semua Data (.xlsx)" dan
+  "Ekspor Katalog Marketplace".
+- Halaman Upload Excel — LAYOUT 2 KOLOM:
+  Kiri: area upload & validasi utama (drag & drop lapang, umpan balik visual,
+  tombol Pilih File Excel / Pilih File Lain, daftar otomatis master di bawah).
+  Kanan: blok Backup & Restore Semua Data (17 Lembar) + daftar terstruktur
+  Unduh Templat Siap Pakai (.xlsx): Pembukuan Lengkap, Bahan Baku, Resep BOM,
+  Master COA Baru, Data Pelanggan, Contoh File Kumulatif — masing-masing dengan
+  deskripsi singkat.
+  Panel pratinjau validasi: ringkasan angka bersih (baris baru · duplikat ·
+  peringatan · ditolak), periode terdeteksi, CTA utama "Konfirmasi Simpan"
+  terpisah dari tombol sekunder, grid ringkas per lembar responsif, tab
+  Semua Baris / Error & Peringatan / Duplikat, kolom pencarian cepat, header
+  tabel lengket, edit langsung error Pokayoke.
+
+==================================================
+H. MODUL SETUP & ONBOARDING CERDAS
+==================================================
+WIZARD SETUP 5 LANGKAH (muncul saat DB kosong / tombol "Panduan Setup"):
+a. Identitas Usaha (nama, pemilik, alamat, kontak, logo lokal) -> Info Usaha.
+b. Pilih Preset Usaha: Produksi Tas/Konveksi Kanvas, Retail/Toko, Kuliner,
+   Mulai dari Kosong.
+c. Rekening & Saldo Awal: tambah Kas Tunai, Bank, E-Wallet/QRIS + saldo;
+   otomatis map ke COA & Saldo Awal dengan penyeimbang Modal (Selisih = 0).
+d. Master Dasar opsional: input manual cepat, upload template, atau pakai preset.
+e. Pilih Mode Sederhana vs Lengkap; selesai langsung ke Dashboard.
+
+PRESET "PRODUKSI TAS KANVAS":
+- Auto isi COA standar + grup + alias (termasuk Marketing 6107/6108).
+- Kategori produk: Tas Kanvas, Pouch, Apron, Tote Bag.
+- Bahan umum: Kain Kanvas, Benang, Tali/Kur, Label, Resleting, Kemasan.
+- Chip pengeluaran cepat: Listrik, Kuota Operasional, Kuota Iklan, Beli Kain,
+  Upah Jahit, Packing.
+- Semua bisa diedit/dihapus.
+
+HALAMAN "REKENING SAYA":
+- CRUD rekening (Kas/Bank/E-Wallet), saldo awal, saldo berjalan, default,
+  urutan favorit.
+- Otomatis tertaut ke COA ASET/DEBIT dengan alias.
+- Tampil sebagai chip/kartu pilihan di semua form transaksi.
+
+KUSTOMISASI KATEGORI & SHORTCUT PENGELUARAN:
+- User bisa tambah chip pengeluaran rutin + map ke grup (OPERASIONAL_OVERHEAD,
+  MARKETING, HPP_BAHAN, ASET, PRIVE, PEMBAYARAN_UTANG_PIUTANG) dan COA.
+- Tambah keyword alias untuk smart resolver.
+- Simpan di metadata lokal/Info Usaha JSON (JANGAN tambah sheet ke-18).
+
+MODE DEMO VS NYATA:
+- Tombol "Kosongkan Data Demo & Mulai Usaha Saya" dengan konfirmasi + tawaran
+  backup 17 sheet.
+- Tombol "Muat Data Contoh".
+- Reset menghasilkan DB bersih, saldo awal 0, Neraca Selisih = 0.
+
+PREFERENSI APLIKASI:
+- Mode Sederhana/Lengkap, rekening default, satuan umum, format tanggal/angka,
+  identitas cetak tag produk. Semua lokal.
+
+==================================================
+I. UX/UI WAJIB
+==================================================
+- Jangan menumpuk tombol di header; navigasi terkelompok.
+- Semua dropdown memakai SearchableCombobox.
+- Bahasa UI utama untuk pemilik UMKM; istilah akuntansi lanjutan di progressive
+  disclosure / Mode Lengkap.
+- Form progressive disclosure (field penting dulu, lanjutan dilipat).
+- Setiap halaman: judul jelas, penjelasan 1 baris, 1 CTA utama.
+- Empty state informatif + contoh transaksi.
+- Responsif penuh mobile-first (chip rekening mudah disentuh, combobox nyaman
+  di HP).
+- Pisahkan tegas "Operasional & Overhead" vs "Biaya Marketing" + tooltip
+  klasifikasi.
+- Visual bersih, lega, hierarki jelas, tanpa scroll berlebihan untuk memilih
+  kategori.
+- Layout kartu/grid produk modern (foto, SKU badge, harga, stok, status
+  peringatan stok minimum).
+- Empty state produk: "Belum ada produk. Tambah produk atau unggah template."
+
+==================================================
+J. MILESTONE EKSEKUSI (internal, output akhir tetap satu aplikasi)
+==================================================
+M0: Fondasi, tipe data, IndexedDB, accountingEngine, pokayokeService,
+    parser/generator 17 sheet, seed demo UMKM.
+M1: Shell UI, Dashboard, Pengeluaran Cepat 3 langkah + SearchableCombobox +
+    smartCategoryResolver + Panduan Pencatatan, Rekening Saya, Setup Wizard.
+M2: excelStyleHelper, Master COA fix + Marketing COA, semua template Excel,
+    Upload Excel 2 kolom.
+M3: Master Bahan multi-baris, Master Model/BOM, Produk/SKU/Foto/Tag/Katalog
+    Marketplace, ZIP paket foto.
+M4: Saldo Awal, Beli Bahan 1 Struk, Produksi BOM, Mutasi Produk, Opname,
+    Piutang/Pesanan/Penyelarasan Kas, StockTraceModal.
+M5: Laporan final (Stok, Neraca, Laba Rugi, Arus Kas, Ringkasan Operasional),
+    Backup/Restore 17 sheet, polish mobile/PWA.
+
+==================================================
+K. ACCEPTANCE TEST WAJIB (semua harus lulus)
+==================================================
+1.  DB kosong -> wizard -> preset tas kanvas -> isi rekening -> selesai ->
+    Neraca Selisih = 0.
+2.  DB kosong -> restore 17 sheet baru -> 0 ditolak, data utuh, saldo kas
+    identik, Neraca Selisih = 0.
+3.  Restore file backup lama (tanpa styling/kolom baru) -> tetap 0 ditolak.
+4.  Ekspor 17 sheet baru -> buka di Excel/LibreOffice: header berwarna, border
+    rapi, freeze row 1, auto-filter aktif, lebar kolom pas, tidak ada teks
+    terpotong (NormalBalance, Grup, Nama, Deskripsi).
+5.  Template Master COA Baru -> dropdown Tipe/Grup/NormalBalance bekerja, contoh
+    baris terbaca, upload balik memperbarui COA; COA Marketing tersedia.
+6.  "Beli Listrik" via Pengeluaran Cepat: cari "listrik" tanpa scroll, pilih
+    rekening, saldo berkurang, kategori Operasional & Overhead, Neraca 0.
+7.  "Beli Kuota": default Operasional & Overhead, opsi ubah ke Marketing
+    berfungsi, tooltip tampil.
+8.  "Kuota untuk iklan Shopee" -> Biaya Marketing.
+9.  Pilih rekening dengan saldo kurang -> Pokayoke mencegah/konfirmasi.
+10. Input banyak bahan sekaligus + stok awal qty/nilai -> tersimpan semua,
+    kartu stok terbentuk.
+11. Beli bahan banyak item 1 struk -> saldo kas terpotong sekali sesuai total,
+    stok tiap bahan bertambah, kartu stok tercatat, Neraca 0.
+12. Produksi 10 pcs -> bahan berkurang sesuai BOM, produk jadi bertambah 10,
+    HPP tercatat; kurang bahan -> Pokayoke.
+13. Mutasi keluar melebihi stok -> Pokayoke mencegah stok minus.
+14. Saldo Awal Produk diisi -> muncul di kartu stok, Neraca tetap 0.
+15. Opname selisih -> mutasi & jurnal penyesuaian benar.
+16. Lacak bahan & produk -> riwayat kronologis, saldo berjalan benar, filter
+    tanggal & pencarian bekerja.
+17. Produk baru -> SKU otomatis unik; upload 2 foto -> set foto utama ->
+    tersimpan di IndexedDB setelah refresh; SKU duplikat ditolak.
+18. Cetak Tag Produk batch 1 kategori -> preview print rapi, QR terbaca berisi
+    SKU.
+19. Ekspor Katalog Marketplace -> CSV/XLSX lengkap (termasuk Harga Promo &
+    NamaFileFoto); stok sama dengan laporan stok; paket foto bernama SKU.
+20. Upload template BOM 3 sheet lalu unggah balik -> model/resep terdaftar/
+    diperbarui.
+21. Halaman Panduan Pencatatan dapat dicari, decision tree kuota tampil, tombol
+    "Coba Catat" mengisi form otomatis.
+22. Tambah rekening baru -> muncul di Pengeluaran Cepat dengan saldo.
+23. Tambah chip "Beli Kardus" -> grup HPP/Operasional -> muncul di form.
+24. Checklist setup di Dashboard update otomatis.
+25. Reset demo -> backup dulu -> DB bersih -> restore 17 sheet -> 0 ditolak,
+    Neraca 0.
+26. Backup 17 sheet -> import ulang -> tidak ada duplikasi tak terkendali
+    sesuai opsi merge.
+27. Mobile: semua dropdown searchable, upload foto, ekspor, cetak tag, dan
+    tombol utama mudah dijangkau; tidak ada error konsol.
+
+==================================================
+L. OUTPUT YANG DIMINTA
+==================================================
+- Bangun aplikasi modular lengkap dan benar-benar jalan lokal (bukan placeholder).
+- Sertakan struktur folder, tipe data, storage schema IndexedDB, aturan
+  Pokayoke, kontrak parser 17 sheet, dan daftar COA.
+- Jika output panjang, pecah internal per milestone dan lanjutkan file yang
+  belum selesai (jangan ulangi file yang sudah lengkap).
+- Setelah tiap milestone, sertakan checklist fitur selesai + cara uji singkat.
+- Verifikasi akhir: build produksi sukses, lint 0 error, semua acceptance test
+  lulus.
