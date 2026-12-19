@@ -4,6 +4,8 @@
  */
 import React from 'react';
 import { AppProvider, useApp } from './app/AppContext';
+import { GoogleAuthProvider } from './auth/GoogleAuthProvider';
+import { AuthGate } from './components/AuthGate';
 import { Layout } from './components/Layout';
 import { BeliBahan } from './pages/BeliBahan';
 import { Dashboard } from './pages/Dashboard';
@@ -91,8 +93,12 @@ const AppContent: React.FC = () => {
 
 export default function App() {
   return (
-    <AppProvider>
-      <AppContent />
-    </AppProvider>
+    <GoogleAuthProvider>
+      <AuthGate>
+        <AppProvider>
+          <AppContent />
+        </AppProvider>
+      </AuthGate>
+    </GoogleAuthProvider>
   );
 }

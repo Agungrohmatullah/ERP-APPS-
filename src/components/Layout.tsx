@@ -25,10 +25,13 @@ import {
   CheckCircle2,
   AlertCircle,
   Info,
+  LogOut,
 } from 'lucide-react';
 import { useApp } from '../app/AppContext';
+import { useAuth } from '../auth/useAuth';
 import { PageRoute } from '../types/domain';
 import { OfflineIndicator, PWAInstallButton } from './PWAInstallButton';
+import { SyncBadge } from './SyncBadge';
 
 interface NavItem {
   id: PageRoute;
@@ -84,7 +87,17 @@ const NAV_GROUPS: NavGroup[] = [
 ];
 
 export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const { snapshot, route, setRoute, toggleMode, exportBackupNow, toast } = useApp();
+  const {
+    snapshot,
+    route,
+    setRoute,
+    toggleMode,
+    exportBackupNow,
+    toast,
+    syncStatus,
+    triggerSync,
+  } = useApp();
+  const { user, logout } = useAuth();
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const navigate = (r: PageRoute) => {
@@ -152,6 +165,10 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           <span>Cadangkan Semua Data (.xlsx)</span>
         </button>
 
+        <div className="flex items-center justify-between gap-2 pt-0.5">
+          <SyncBadge status={syncStatus} onSync={() => void triggerSync()} />
+        </div>
+
         <PWAInstallButton />
       </div>
 
@@ -190,6 +207,29 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
           </div>
         ))}
       </nav>
+
+      {/* Account & Logout Footer */}
+      {user && (
+        <div className="px-3 py-3 border-t border-slate-200 flex items-center justify-between gap-2 bg-slate-50/70">
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] font-semibold text-slate-800 truncate">
+              {user.name || user.email || 'Akun Google'}
+            </div>
+            {user.email && (
+              <div className="text-[10px] text-slate-500 truncate">{user.email}</div>
+            )}
+          </div>
+          <button
+            type="button"
+            onClick={logout}
+            title="Keluar dari akun Google"
+            className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-[11px] font-semibold text-slate-600 hover:text-red-700 hover:border-red-200 hover:bg-red-50 transition-colors shrink-0 cursor-pointer"
+          >
+            <LogOut className="w-3.5 h-3.5" />
+            <span>Keluar</span>
+          </button>
+        </div>
+      )}
     </div>
   );
 
@@ -215,14 +255,18 @@ export const Layout: React.FC<{ children: React.ReactNode }> = ({ children }) =>
             KanvasBuku
           </span>
         </div>
-        <button
-          type="button"
-          onClick={() => void exportBackupNow()}
-          className="flex items-center gap-1.5 rounded-xl bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800 whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          <span>Cadangkan (.xlsx)</span>
-        </button>
+        <div className="flex items-center gap-1.5 shrink-0">
+          <SyncBadge status={syncStatus} onSync={() => void triggerSync()} />
+          <button
+            type="button"
+            onClick={() => void exportBackupNow()}
+            aria-label="Cadangkan (.xlsx)"
+            title="Cadangkan (.xlsx)"
+            className="flex items-center justify-center rounded-xl bg-teal-700 p-2 text-white hover:bg-teal-800 shrink-0"
+          >
+            <Download className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </header>
 
       {/* Mobile Slide-Over Drawer */}

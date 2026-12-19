@@ -1,4 +1,5 @@
-import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { useAuth } from '../auth/useAuth';
 import {
   AccountingLedgerResult,
   buildAccountingLedger,
@@ -7,12 +8,13 @@ import { pokayokeService, SystemHealthReport } from '../engine/pokayokeService';
 import { exportBackup17Excel } from '../excel/generator17';
 import {
   createEmptySnapshot,
-  loadFullSnapshot,
-  loadPreferences,
-  replaceFullSnapshot,
-  savePreferences,
+  estimateStorageUsage,
+  serializeSnapshotToJson,
 } from '../storage/indexeddb';
+import { migrateLegacyDataForUser } from '../storage/migration';
+import { createScopedStorage, ScopedStorage } from '../storage/scopedStorage';
 import { buildPresetSnapshot, createDemoUMKMSnapshot } from '../storage/seedDemo';
+import { createKanvasSyncEngine, SyncStatus } from '../storage/syncEngine';
 import {
   AppDatabaseSnapshot,
   Bahan,
@@ -36,6 +38,7 @@ import {
   Rekening,
   SaldoAwal,
   Transaksi,
+  UserPreferences,
 } from '../types/domain';
 import { todayISO } from '../utils/format';
 import { generateId } from '../utils/id';
@@ -53,6 +56,12 @@ interface AppContextValue {
   ledger: AccountingLedgerResult;
   health: SystemHealthReport;
   loading: boolean;
+  userId: string;
+  storage: ScopedStorage;
+  syncStatus: SyncStatus;
+  triggerSync: () => Promise<void>;
+  estimateStorage: () => Promise<{ usedBytes: number; quotaBytes: number; percentUsed: number }>;
+  serializeSnapshot: (snap: AppDatabaseSnapshot) => string;
   route: PageRoute;
   setRoute: (r: PageRoute) => void;
   pengeluaranPrefill: PengeluaranPrefill | null;
@@ -121,8 +130,27 @@ interface AppContextValue {
 const AppContext = createContext<AppContextValue | null>(null);
 
 export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const { user, token } = useAuth();
+  const userId = user?.sub || '';
+
+  const tokenRef = useRef<string | null>(token);
+  tokenRef.current = token;
+
+  const storage = useMemo(() => createScopedStorage(userId), [userId]);
+  const syncManager = useMemo(
+    () =>
+      createKanvasSyncEngine({
+        userId,
+        getAccessToken: () => tokenRef.current,
+        storeName: 'kanvasbuku',
+        debounceMs: 1000,
+      }),
+    [userId]
+  );
+
   const [snapshot, setSnapshot] = useState<AppDatabaseSnapshot>(() => createEmptySnapshot());
   const [loading, setLoading] = useState(true);
+  const [syncStatus, setSyncStatus] = useState<SyncStatus>(() => syncManager.getStatus());
   const [route, setRoute] = useState<PageRoute>('dashboard');
   const [pengeluaranPrefill, setPengeluaranPrefill] = useState<PengeluaranPrefill | null>(null);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' | 'info' } | null>(null);
@@ -137,22 +165,99 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     []
   );
 
+  // Subscribe to drivestash sync status and clean up manager on unmount / user change.
+  useEffect(() => {
+    const unsubscribe = syncManager.onStatusChange(setSyncStatus);
+    return () => {
+      unsubscribe();
+      syncManager.destroy();
+    };
+  }, [syncManager]);
+
+  const hydrateFromStorage = useCallback(async (): Promise<AppDatabaseSnapshot> => {
+    const storedSnap = await syncManager.getRecord<AppDatabaseSnapshot>('snapshot');
+    const storedPhotos = (await storage.get<FotoProduk[]>('fotoProduk_blobs')) || [];
+    const storedPrefs = await syncManager.getRecord<UserPreferences>('preferences');
+
+    const base = createEmptySnapshot();
+    const merged: AppDatabaseSnapshot = storedSnap
+      ? {
+          ...base,
+          ...storedSnap,
+          infoUsaha: { ...base.infoUsaha, ...storedSnap.infoUsaha },
+          rekening: storedSnap.rekening?.length ? storedSnap.rekening : base.rekening,
+          coa: storedSnap.coa?.length ? storedSnap.coa : base.coa,
+          fotoProduk: storedPhotos,
+        }
+      : { ...base, fotoProduk: storedPhotos };
+
+    if (storedPrefs) {
+      merged.infoUsaha.mode = storedPrefs.mode || merged.infoUsaha.mode;
+      merged.infoUsaha.formatTanggal =
+        storedPrefs.formatTanggal || merged.infoUsaha.formatTanggal;
+      if (storedPrefs.namaCetakTag) {
+        merged.infoUsaha.namaCetakTag = storedPrefs.namaCetakTag;
+      }
+    }
+    return merged;
+  }, [storage, syncManager]);
+
+  const persistSnapshotToScoped = useCallback(
+    async (next: AppDatabaseSnapshot) => {
+      const snapshotWithoutBlobs: AppDatabaseSnapshot = {
+        ...next,
+        fotoProduk: [],
+      };
+      const prefs: UserPreferences = {
+        mode: next.infoUsaha.mode,
+        rekeningDefaultId:
+          next.rekening.find((r) => r.isDefault)?.id || next.rekening[0]?.id || 'rek-kas',
+        formatTanggal: next.infoUsaha.formatTanggal,
+        satuanUmum: next.infoUsaha.satuanUmum,
+        namaCetakTag: next.infoUsaha.namaCetakTag || next.infoUsaha.nama,
+      };
+      await Promise.all([
+        storage.set('fotoProduk_blobs', next.fotoProduk),
+        syncManager.putRecord('snapshot', snapshotWithoutBlobs),
+        syncManager.putRecord('products', next.produk),
+        syncManager.putRecord('preferences', prefs),
+      ]);
+    },
+    [storage, syncManager]
+  );
+
   useEffect(() => {
     let mounted = true;
+    setLoading(true);
     (async () => {
       try {
-        const loaded = await loadFullSnapshot();
-        const prefs = loadPreferences();
+        await migrateLegacyDataForUser(userId, syncManager, storage);
+        const loaded = await hydrateFromStorage();
         if (!mounted) return;
-        loaded.infoUsaha.mode = prefs.mode || loaded.infoUsaha.mode;
-        loaded.infoUsaha.formatTanggal = prefs.formatTanggal || loaded.infoUsaha.formatTanggal;
-        if (prefs.namaCetakTag) loaded.infoUsaha.namaCetakTag = prefs.namaCetakTag;
         setSnapshot(loaded);
-        if (!loaded.infoUsaha.setupSelesai && loaded.transaksi.length === 0 && loaded.produk.length === 0) {
+        if (
+          !loaded.infoUsaha.setupSelesai &&
+          loaded.transaksi.length === 0 &&
+          loaded.produk.length === 0
+        ) {
           setRoute('setup-wizard');
         }
+        // Pull any newer remote state from Google Drive appDataFolder on startup.
+        if (navigator.onLine && tokenRef.current) {
+          await syncManager.syncNow();
+          const afterSync = await hydrateFromStorage();
+          if (!mounted) return;
+          setSnapshot(afterSync);
+          if (
+            afterSync.infoUsaha.setupSelesai ||
+            afterSync.transaksi.length > 0 ||
+            afterSync.produk.length > 0
+          ) {
+            setRoute((cur) => (cur === 'setup-wizard' ? 'dashboard' : cur));
+          }
+        }
       } catch (err) {
-        console.error('Gagal memuat database lokal:', err);
+        console.error('Gagal memuat database lokal per-akun:', err);
       } finally {
         if (mounted) setLoading(false);
       }
@@ -160,7 +265,13 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     return () => {
       mounted = false;
     };
-  }, []);
+  }, [userId, storage, syncManager, hydrateFromStorage]);
+
+  const triggerSync = useCallback(async () => {
+    await syncManager.syncNow();
+    const afterSync = await hydrateFromStorage();
+    setSnapshot(afterSync);
+  }, [syncManager, hydrateFromStorage]);
 
   const ledger = useMemo(() => buildAccountingLedger(snapshot), [snapshot]);
   const health = useMemo(
@@ -175,33 +286,18 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         nextSnap = updater(prev);
         return nextSnap;
       });
-      await replaceFullSnapshot(nextSnap);
-      savePreferences({
-        mode: nextSnap.infoUsaha.mode,
-        rekeningDefaultId:
-          nextSnap.rekening.find((r) => r.isDefault)?.id ||
-          nextSnap.rekening[0]?.id ||
-          'rek-kas',
-        formatTanggal: nextSnap.infoUsaha.formatTanggal,
-        satuanUmum: nextSnap.infoUsaha.satuanUmum,
-        namaCetakTag: nextSnap.infoUsaha.namaCetakTag || nextSnap.infoUsaha.nama,
-      });
+      await persistSnapshotToScoped(nextSnap);
     },
-    []
+    [persistSnapshotToScoped]
   );
 
-  const restoreSnapshot = useCallback(async (next: AppDatabaseSnapshot) => {
-    setSnapshot(next);
-    await replaceFullSnapshot(next);
-    savePreferences({
-      mode: next.infoUsaha.mode,
-      rekeningDefaultId:
-        next.rekening.find((r) => r.isDefault)?.id || next.rekening[0]?.id || 'rek-kas',
-      formatTanggal: next.infoUsaha.formatTanggal,
-      satuanUmum: next.infoUsaha.satuanUmum,
-      namaCetakTag: next.infoUsaha.namaCetakTag || next.infoUsaha.nama,
-    });
-  }, []);
+  const restoreSnapshot = useCallback(
+    async (next: AppDatabaseSnapshot) => {
+      setSnapshot(next);
+      await persistSnapshotToScoped(next);
+    },
+    [persistSnapshotToScoped]
+  );
 
   const updateInfoUsaha = useCallback(
     async (patch: Partial<InfoUsaha>) => {
@@ -899,11 +995,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           }
         });
       }
+      await syncManager.putRecord('setup', params);
       await restoreSnapshot(next);
       setRoute('dashboard');
       showToast('Usaha Anda siap digunakan. Neraca Selisih = Rp 0.');
     },
-    [restoreSnapshot, showToast]
+    [restoreSnapshot, showToast, syncManager]
   );
 
   const resetToCleanBusiness = useCallback(async () => {
@@ -944,6 +1041,12 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         ledger,
         health,
         loading,
+        userId,
+        storage,
+        syncStatus,
+        triggerSync,
+        estimateStorage: estimateStorageUsage,
+        serializeSnapshot: serializeSnapshotToJson,
         route,
         setRoute,
         pengeluaranPrefill,

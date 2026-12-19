@@ -10,41 +10,94 @@ import {
 } from 'lucide-react';
 import { useApp } from '../app/AppContext';
 import { DEFAULT_REKENING_LIST } from '../engine/coaDefaults';
+import { useFormDraft } from '../hooks/useFormDraft';
 import { buildPresetSnapshot } from '../storage/seedDemo';
 import { Bahan, ModeTampilan, PresetUsaha, Rekening, TipeRekening } from '../types/domain';
 import { formatRupiah, parseAngkaInput } from '../utils/format';
 import { generateId } from '../utils/id';
 
+const SETUP_DRAFT_KEY = 'kanvasbuku:setup_draft';
+
+interface SetupDraftValues {
+  step: number;
+  nama: string;
+  pemilik: string;
+  alamat: string;
+  kontak: string;
+  logoDataUrl?: string;
+  preset: PresetUsaha;
+  rekeningList: Rekening[];
+  starterBahan: Bahan[];
+  mode: ModeTampilan;
+}
+
+function createInitialSetupValues(): SetupDraftValues {
+  return {
+    step: 1,
+    nama: '',
+    pemilik: '',
+    alamat: '',
+    kontak: '',
+    logoDataUrl: undefined,
+    preset: 'TAS_KANVAS',
+    rekeningList: DEFAULT_REKENING_LIST.map((r) => ({ ...r })),
+    starterBahan: buildPresetSnapshot('TAS_KANVAS').bahan,
+    mode: 'SEDERHANA',
+  };
+}
+
 export const SetupWizard: React.FC = () => {
   const { completeWizard, loadDemoData, setRoute } = useApp();
-  const [step, setStep] = useState(1);
-
-  // Step 1: Identitas
-  const [nama, setNama] = useState('');
-  const [pemilik, setPemilik] = useState('');
-  const [alamat, setAlamat] = useState('');
-  const [kontak, setKontak] = useState('');
-  const [logoDataUrl, setLogoDataUrl] = useState<string | undefined>(undefined);
-
-  // Step 2: Preset
-  const [preset, setPreset] = useState<PresetUsaha>('TAS_KANVAS');
-
-  // Step 3: Rekening & Saldo Awal
-  const [rekeningList, setRekeningList] = useState<Rekening[]>(
-    DEFAULT_REKENING_LIST.map((r) => ({ ...r }))
+  const [initialValues] = useState<SetupDraftValues>(createInitialSetupValues);
+  const { values, setValues, clearDraft, isRestored } = useFormDraft<SetupDraftValues>(
+    SETUP_DRAFT_KEY,
+    initialValues,
+    { exclude: ['password'] }
   );
+  const [showRestoredNotice, setShowRestoredNotice] = useState<boolean>(isRestored);
+  const [saving, setSaving] = useState(false);
 
-  // Step 4: Bahan opsional dari preset
-  const [starterBahan, setStarterBahan] = useState<Bahan[]>(() =>
-    buildPresetSnapshot('TAS_KANVAS').bahan
-  );
+  const step = Math.min(5, Math.max(1, Number(values.step) || 1));
+  const {
+    nama,
+    pemilik,
+    alamat,
+    kontak,
+    logoDataUrl,
+    preset,
+    rekeningList,
+    starterBahan,
+    mode,
+  } = values;
 
-  // Step 5: Mode
-  const [mode, setMode] = useState<ModeTampilan>('SEDERHANA');
+  const setStep = (updater: number | ((prev: number) => number)) => {
+    setValues((prev) => {
+      const current = Math.min(5, Math.max(1, Number(prev.step) || 1));
+      const next = typeof updater === 'function' ? updater(current) : updater;
+      return { ...prev, step: Math.min(5, Math.max(1, next)) };
+    });
+  };
+
+  const setRekeningList = (updater: (prev: Rekening[]) => Rekening[]) => {
+    setValues((prev) => ({
+      ...prev,
+      rekeningList: updater(Array.isArray(prev.rekeningList) ? prev.rekeningList : []),
+    }));
+  };
+
+  const setStarterBahan = (updater: (prev: Bahan[]) => Bahan[]) => {
+    setValues((prev) => ({
+      ...prev,
+      starterBahan: updater(Array.isArray(prev.starterBahan) ? prev.starterBahan : []),
+    }));
+  };
 
   const handlePresetPick = (p: PresetUsaha) => {
-    setPreset(p);
-    setStarterBahan(buildPresetSnapshot(p).bahan);
+    setValues((prev) => ({
+      ...prev,
+      preset: p,
+      starterBahan: buildPresetSnapshot(p).bahan,
+    }));
   };
 
   const handleLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -52,23 +105,44 @@ export const SetupWizard: React.FC = () => {
     if (!file) return;
     const reader = new FileReader();
     reader.onload = () => {
-      if (typeof reader.result === 'string') setLogoDataUrl(reader.result);
+      if (typeof reader.result === 'string') {
+        const result = reader.result;
+        setValues((prev) => ({ ...prev, logoDataUrl: result }));
+      }
     };
     reader.readAsDataURL(file);
   };
 
   const handleFinish = async () => {
-    await completeWizard({
-      preset,
-      nama: nama.trim() || 'Usaha Kanvas Saya',
-      pemilik: pemilik.trim(),
-      alamat: alamat.trim(),
-      kontak: kontak.trim(),
-      logoDataUrl,
-      rekening: rekeningList,
-      mode,
-      starterBahan,
-    });
+    if (saving) return;
+    setSaving(true);
+    try {
+      await completeWizard({
+        preset,
+        nama: nama.trim() || 'Usaha Kanvas Saya',
+        pemilik: pemilik.trim(),
+        alamat: alamat.trim(),
+        kontak: kontak.trim(),
+        logoDataUrl,
+        rekening: rekeningList,
+        mode,
+        starterBahan,
+      });
+      clearDraft();
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleLoadDemo = async () => {
+    if (saving) return;
+    setSaving(true);
+    try {
+      await loadDemoData();
+      clearDraft();
+    } finally {
+      setSaving(false);
+    }
   };
 
   return (
@@ -82,13 +156,27 @@ export const SetupWizard: React.FC = () => {
         </div>
         <button
           type="button"
-          onClick={() => void loadDemoData()}
-          className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100 whitespace-nowrap self-start"
+          disabled={saving}
+          onClick={() => void handleLoadDemo()}
+          className="inline-flex items-center gap-2 rounded-xl border border-teal-200 bg-teal-50 px-3.5 py-2 text-xs font-semibold text-teal-800 hover:bg-teal-100 disabled:opacity-50 whitespace-nowrap self-start"
         >
           <Sparkles className="w-4 h-4" />
           <span>Muat Data Contoh (Demo)</span>
         </button>
       </div>
+
+      {showRestoredNotice && (
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-teal-200 bg-teal-50/70 px-4 py-2.5 text-xs text-teal-900">
+          <span>Draft setup sebelumnya dipulihkan otomatis. Anda dapat melanjutkan dari langkah {step}.</span>
+          <button
+            type="button"
+            onClick={() => setShowRestoredNotice(false)}
+            className="font-semibold text-teal-700 hover:underline whitespace-nowrap"
+          >
+            Tutup
+          </button>
+        </div>
+      )}
 
       {/* Stepper */}
       <div className="grid grid-cols-5 gap-1.5">
@@ -131,7 +219,7 @@ export const SetupWizard: React.FC = () => {
                 <input
                   type="text"
                   value={nama}
-                  onChange={(e) => setNama(e.target.value)}
+                  onChange={(e) => setValues((prev) => ({ ...prev, nama: e.target.value }))}
                   placeholder="Contoh: Kanvas Karya Studio"
                   className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm"
                 />
@@ -141,7 +229,7 @@ export const SetupWizard: React.FC = () => {
                 <input
                   type="text"
                   value={pemilik}
-                  onChange={(e) => setPemilik(e.target.value)}
+                  onChange={(e) => setValues((prev) => ({ ...prev, pemilik: e.target.value }))}
                   placeholder="Contoh: Rani Wijaya"
                   className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm"
                 />
@@ -151,7 +239,7 @@ export const SetupWizard: React.FC = () => {
                 <input
                   type="text"
                   value={kontak}
-                  onChange={(e) => setKontak(e.target.value)}
+                  onChange={(e) => setValues((prev) => ({ ...prev, kontak: e.target.value }))}
                   placeholder="0812-xxxx-xxxx"
                   className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm"
                 />
@@ -170,7 +258,7 @@ export const SetupWizard: React.FC = () => {
               <input
                 type="text"
                 value={alamat}
-                onChange={(e) => setAlamat(e.target.value)}
+                onChange={(e) => setValues((prev) => ({ ...prev, alamat: e.target.value }))}
                 placeholder="Alamat usaha untuk cetak struk & tag"
                 className="w-full h-11 px-3.5 rounded-xl border border-slate-200 text-sm"
               />
@@ -434,7 +522,7 @@ export const SetupWizard: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <button
                 type="button"
-                onClick={() => setMode('SEDERHANA')}
+                onClick={() => setValues((prev) => ({ ...prev, mode: 'SEDERHANA' }))}
                 className={`text-left rounded-xl border p-4 ${
                   mode === 'SEDERHANA'
                     ? 'border-teal-700 bg-teal-50/60 ring-2 ring-teal-700/15'
@@ -448,7 +536,7 @@ export const SetupWizard: React.FC = () => {
               </button>
               <button
                 type="button"
-                onClick={() => setMode('LENGKAP')}
+                onClick={() => setValues((prev) => ({ ...prev, mode: 'LENGKAP' }))}
                 className={`text-left rounded-xl border p-4 ${
                   mode === 'LENGKAP'
                     ? 'border-teal-700 bg-teal-50/60 ring-2 ring-teal-700/15'
@@ -488,11 +576,12 @@ export const SetupWizard: React.FC = () => {
           ) : (
             <button
               type="button"
-              onClick={handleFinish}
-              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 px-5 py-2.5 text-xs font-semibold text-white hover:bg-teal-800"
+              disabled={saving}
+              onClick={() => void handleFinish()}
+              className="inline-flex items-center gap-1.5 rounded-xl bg-teal-700 px-5 py-2.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50"
             >
               <CheckCircle2 className="w-4 h-4" />
-              <span>Selesai & Buka Dasbor</span>
+              <span>{saving ? 'Menyimpan...' : 'Selesai & Buka Dasbor'}</span>
             </button>
           )}
         </div>

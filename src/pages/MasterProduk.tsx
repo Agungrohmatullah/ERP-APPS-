@@ -19,7 +19,6 @@ import { ComboboxOption, SearchableCombobox } from '../components/SearchableComb
 import { StockTraceModal } from '../components/StockTraceModal';
 import { TagPrintModal } from '../components/TagPrintModal';
 import { pokayokeService } from '../engine/pokayokeService';
-import { estimateStorageUsage } from '../storage/indexeddb';
 import { FotoProduk, Produk, StatusProduk } from '../types/domain';
 import { formatAngka, formatRupiah } from '../utils/format';
 import { buildAutoSKU, generateId } from '../utils/id';
@@ -74,7 +73,7 @@ async function compressImageFile(file: File, maxDim = 1200): Promise<Blob> {
 }
 
 export const MasterProduk: React.FC = () => {
-  const { snapshot, ledger, saveProdukWithPhotos, deleteProduk, showToast } = useApp();
+  const { snapshot, ledger, saveProdukWithPhotos, deleteProduk, showToast, estimateStorage } = useApp();
 
   // Filter states via SearchableCombobox
   const [filterKategori, setFilterKategori] = useState('');
@@ -109,8 +108,8 @@ export const MasterProduk: React.FC = () => {
   const [storageInfo, setStorageInfo] = useState({ usedBytes: 0, quotaBytes: 50 * 1024 * 1024, percentUsed: 0 });
 
   useEffect(() => {
-    void estimateStorageUsage().then(setStorageInfo);
-  }, [snapshot.fotoProduk.length, snapshot.produk.length]);
+    void estimateStorage().then(setStorageInfo);
+  }, [estimateStorage, snapshot.fotoProduk.length, snapshot.produk.length]);
 
   // Blob URL cache for grid display
   const photoUrlMap = useMemo(() => {

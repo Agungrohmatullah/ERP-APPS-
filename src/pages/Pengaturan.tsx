@@ -12,7 +12,6 @@ import {
 } from 'lucide-react';
 import { useApp } from '../app/AppContext';
 import { ALL_GRUP_COA } from '../engine/coaDefaults';
-import { serializeSnapshotToJson } from '../storage/indexeddb';
 import { AppDatabaseSnapshot, ChipPengeluaran, GrupCOA, ModeTampilan } from '../types/domain';
 import { todayISO } from '../utils/format';
 import { generateId } from '../utils/id';
@@ -27,6 +26,7 @@ export const PengaturanPage: React.FC = () => {
     loadDemoData,
     exportBackupNow,
     restoreSnapshot,
+    serializeSnapshot,
     showToast,
   } = useApp();
 
@@ -91,7 +91,7 @@ export const PengaturanPage: React.FC = () => {
   };
 
   const handleExportJson = () => {
-    const json = serializeSnapshotToJson(snapshot);
+    const json = serializeSnapshot(snapshot);
     const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
     saveAs(blob, `KanvasBuku-JSON-${todayISO()}.json`);
     showToast('Backup JSON lokal berhasil diunduh.');
